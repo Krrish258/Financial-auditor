@@ -1,0 +1,27 @@
+# Core LangChain
+langchain>=0.3
+langchain-community>=0.3
+langchain-core>=0.3
+langchain-chroma>=0.1
+
+# LLM providers
+langchain-ollama>=0.2
+langchain-openai>=0.2
+
+# HuggingFace embeddings (local sentence-transformers bridge)
+langchain-huggingface>=0.1
+
+# Embeddings (open-source, runs locally)
+sentence-transformers>=3.0
+
+# Vector Database
+chromadb>=0.5
+
+# PDF Extraction
+pdfplumber>=0.11
+pypdf>=4.0
+
+# Utilities
+python-dotenv>=1.0
+pydantic>=2.0
+numexpr>=2.8
