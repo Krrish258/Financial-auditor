@@ -44,10 +44,10 @@ class FinancialNumberParser:
 
     # Multipliers when a unit word appears in the string
     _UNIT_SCALE = {
-        "trillion": 1_000_000.0,
-        "billion":  1_000.0,       # expressed in millions
-        "million":  1.0,
-        "thousand": 0.001,
+        "trillion": 1_000_000_000_000.0,
+        "billion":  1_000_000_000.0,
+        "million":  1_000_000.0,
+        "thousand": 1_000.0,
     }
 
     @classmethod
@@ -193,7 +193,30 @@ class FinancialCalculator:
         cleaned = expression.strip()
         cleaned = re.sub(r"\s+", " ", cleaned)
 
-        result = SafeExpressionEvaluator.evaluate(cleaned)
+        # Tokenize around math operators and brackets to parse individual numbers
+        # This allows replacing "$3,000 million" with "3000000000.0" safely inside the eval
+        token_pattern = r'(\+|-|\*|/|\*\*|%|\(|\))'
+        tokens = re.split(token_pattern, cleaned)
+        
+        parsed_tokens = []
+        for token in tokens:
+            token_strip = token.strip()
+            if not token_strip:
+                continue
+            if token_strip in ('+', '-', '*', '/', '**', '%', '(', ')'):
+                parsed_tokens.append(token_strip)
+            else:
+                try:
+                    # Attempt to parse as a financial number
+                    val = FinancialNumberParser.parse(token_strip)
+                    parsed_tokens.append(str(val))
+                except ValueError:
+                    # If it can't parse, just leave it (eval might catch the error later)
+                    parsed_tokens.append(token_strip)
+
+        cleaned_parsed = " ".join(parsed_tokens)
+
+        result = SafeExpressionEvaluator.evaluate(cleaned_parsed)
 
         return {
             "expression":        cleaned,
@@ -226,18 +249,18 @@ class FinancialCalculator:
         if previous == 0:
             raise ZeroDivisionError("Previous year value cannot be zero.")
         change = current - previous
-        result = (change / previous) * 100
+        result = (change / abs(previous)) * 100
         direction = "increase" if result >= 0 else "decrease"
         return {
-            "expression":       f"(({cls._fmt(current)} - {cls._fmt(previous)}) / {cls._fmt(previous)}) × 100",
+            "expression":       f"(({cls._fmt(current)} - {cls._fmt(previous)}) / |{cls._fmt(previous)}|) × 100",
             "result":           result,
             "formatted_result": f"{result:+.2f}%",
             "steps": (
                 f"Step 1: {cls._fmt(current)} - {cls._fmt(previous)} "
                 f"= {cls._fmt(change)} (absolute change)\n"
-                f"Step 2: {cls._fmt(change)} ÷ {cls._fmt(previous)} "
-                f"= {change/previous:.6f}\n"
-                f"Step 3: {change/previous:.6f} × 100 = {result:.4f}%\n"
+                f"Step 2: {cls._fmt(change)} ÷ {cls._fmt(abs(previous))} "
+                f"= {change/abs(previous):.6f}\n"
+                f"Step 3: {change/abs(previous):.6f} × 100 = {result:.4f}%\n"
                 f"Result: {result:+.2f}% {direction}"
             ),
         }

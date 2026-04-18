@@ -106,20 +106,17 @@ def run_single_query(agent: FinancialAuditorAgent, question: str):
 
 
 def run_ingestion(agent: FinancialAuditorAgent, pdf_path: str):
-    """Dynamically ingest a PDF file into the vector store."""
+    """Dynamically ingest a PDF file into the vector store using streaming batch mode."""
     from src.ingestion.pdf_loader import PDFIngestionPipeline
     path = Path(pdf_path)
     if not path.exists():
         print(f"[Error] File not found: {pdf_path}")
         return
-    print(f"Ingesting {path.name}...")
+    print(f"Ingesting {path.name} (streaming mode — 10 pages per batch)...")
     pipeline = PDFIngestionPipeline(chunk_size=1000, chunk_overlap=150)
-    documents = pipeline.load(str(path))
-    if getattr(agent._store, '_store', None) is None:
-        agent._store.build(documents)
-    else:
-        agent._store.add_documents(documents)
-    print(f"Successfully ingested {Path(path).name}!")
+    # Pass the store directly: chunks are flushed every 10 pages, never all in RAM at once
+    pipeline.load(str(path), store=agent._store, batch_size=10)
+    print(f"✓ Successfully ingested {path.name}!")
 
 
 def main():

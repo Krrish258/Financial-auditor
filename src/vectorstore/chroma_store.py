@@ -129,36 +129,31 @@ class FinancialVectorStore:
         query: str,
         k: int = 5,
         source: Optional[str] = None,
-        section: Optional[str] = None,
     ) -> list[Document]:
         """
-        Standard semantic similarity search across the full collection.
+        Standard semantic similarity search across the full collection (text + tables).
 
         Parameters
         ----------
         query   : natural language query
         k       : number of chunks to return
         source  : optional filter e.g. 'apple_10k_2023'
-        section : optional filter e.g. 'Item 8: Financial Statements'
         """
         self._require_store()
-        where = self._build_filter(source=source, section=section)
-        return self._store.similarity_search(query, k=k, filter=where or None)
+        where = self._build_filter(source=source)
+        return self._store.similarity_search(query, k=k, filter=where)
 
     def table_search(
         self,
         query: str,
         k: int = 5,
         source: Optional[str] = None,
-        section: Optional[str] = None,
     ) -> list[Document]:
         """
-        Retrieve financial numbers. 
-        (We intentionally DO NOT filter by is_table=True anymore because real-world
-        reports use invisible gridlines, causing structural tables to parse as text chunks).
+        Retrieve ONLY financial tables using semantic similarity.
         """
         self._require_store()
-        where = self._build_filter(source=source, section=section)
+        where = self._build_filter(source=source, is_table=True)
         return self._store.similarity_search(query, k=k, filter=where)
 
     def company_search(
@@ -212,7 +207,6 @@ class FinancialVectorStore:
     def _build_filter(
         self,
         source: Optional[str] = None,
-        section: Optional[str] = None,
         is_table: Optional[bool] = None,
     ) -> dict:
         """
@@ -222,13 +216,11 @@ class FinancialVectorStore:
         conditions = []
         if source is not None:
             conditions.append({"source": {"$eq": source}})
-        if section is not None:
-            conditions.append({"section": {"$eq": section}})
         if is_table is not None:
             conditions.append({"is_table": {"$eq": is_table}})
 
         if not conditions:
-            return {}
+            return None   # ChromaDB rejects {}, must pass None for no filter
         if len(conditions) == 1:
             return conditions[0]
         return {"$and": conditions}

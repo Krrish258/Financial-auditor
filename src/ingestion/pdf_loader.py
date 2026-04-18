@@ -12,51 +12,14 @@ Design decisions relevant to the research paper:
 
 import re
 import os
-import json
+import gc
 from pathlib import Path
 from typing import Optional, List
 
-import pdfplumber
+import fitz          # PyMuPDF — C-based, memory-efficient page text extraction
+import pdfplumber    # kept for geometric table detection only
 from pypdf import PdfReader
 from langchain_core.documents import Document
-
-# ── Section Patterns ─────────────────────────────────────────────────────────
-# Matches global financial standard headers (India, EU, SEC 10-K, etc).
-# Used to tag each page/chunk with the correct financial section context.
-SECTION_PATTERNS = [
-    # Global / Universal Patterns
-    (r"balance\s+sheet|statement\s+of\s+financial\s+position", "Balance Sheet"),
-    (r"income\s+statement|profit\s+and\s+loss|p&l|statement\s+of\s+comprehensive\s+income", "Income Statement"),
-    (r"cash\s+flow|statement\s+of\s+cash\s+flows", "Cash Flows"),
-    (r"notes\s+to\s+accounts|notes\s+to\s+financial\s+statements", "Notes to Accounts"),
-    (r"director\'?s\s+report|board\'?s\s+report", "Director's Report"),
-    (r"independent\s+auditor\'?s\s+report", "Auditor's Report"),
-    (r"management\s+discussion|md&a", "Management Discussion"),
-    
-    # Legacy US SEC 10-K Specific (Maintained for backward compatibility)
-    (r"item\s+1a[\.\s]", "Item 1A: Risk Factors"),
-    (r"item\s+1b[\.\s]", "Item 1B: Unresolved Staff Comments"),
-    (r"item\s+1[\.\s]",  "Item 1: Business"),
-    (r"item\s+2[\.\s]",  "Item 2: Properties"),
-    (r"item\s+3[\.\s]",  "Item 3: Legal Proceedings"),
-    (r"item\s+5[\.\s]",  "Item 5: Market Information"),
-    (r"item\s+6[\.\s]",  "Item 6: Selected Financial Data"),
-    (r"item\s+7a[\.\s]", "Item 7A: Quantitative Market Risk"),
-    (r"item\s+7[\.\s]",  "Item 7: MD&A"),
-    (r"item\s+8[\.\s]",  "Item 8: Financial Statements"),
-    (r"item\s+9a[\.\s]", "Item 9A: Controls and Procedures"),
-    (r"item\s+9[\.\s]",  "Item 9: Disagreements with Accountants"),
-]
-
-
-def detect_section(text: str) -> str:
-    """Return the most specific 10-K section name found in text, or 'Unknown'."""
-    lowered = text.lower()
-    for pattern, label in SECTION_PATTERNS:
-        if re.search(pattern, lowered):
-            return label
-    return "Unknown"
-
 
 # ── Table Serialisation ───────────────────────────────────────────────────────
 
@@ -88,6 +51,20 @@ def table_to_text(table: list[list]) -> str:
     return "\n".join(rows)
 
 
+def detect_section(text: str) -> str:
+    """
+    Detect the 10-K item section of a chunk of text.
+    """
+    text_upper = text.upper()
+    if "ITEM 7." in text_upper or "ITEM 7:" in text_upper:
+        return "Item 7: MD&A"
+    elif "ITEM 8." in text_upper or "ITEM 8:" in text_upper:
+        return "Item 8: Financial Statements"
+    elif "ITEM 1A." in text_upper or "ITEM 1A:" in text_upper:
+        return "Item 1A: Risk Factors"
+    return "Unknown"
+
+
 # ── Core Extractor ────────────────────────────────────────────────────────────
 
 class PDFIngestionPipeline:
@@ -101,82 +78,126 @@ class PDFIngestionPipeline:
     chunk_overlap: character overlap between consecutive chunks (context window)
     """
 
-    def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 150):
+    def __init__(self, chunk_size: int = 1500, chunk_overlap: int = 300):
+        """Larger chunks and more overlap prevents financial table rows being split from their labels."""
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def load(self, pdf_path: str) -> list[Document]:
+    def load(self, pdf_path: str, store=None, batch_size: int = 10) -> list[Document]:
         """
-        Main entry point. Loads a 10-K PDF and returns a flat list of
-        Document objects (text chunks + table chunks) with metadata.
+        Main entry point. Loads a PDF and returns Document objects.
+
+        Uses PyMuPDF (fitz) for memory-efficient text extraction, and pdfplumber
+        for geometric table detection on pages that actually contain text tables.
+
+        When `store` is provided, chunks are flushed to the vector store every
+        `batch_size` pages rather than accumulated in RAM.
         """
         pdf_path = Path(pdf_path)
         if not pdf_path.exists():
             raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
-        source_name = pdf_path.stem          # e.g. "apple_10k_2023"
+        source_name = pdf_path.stem
         documents: list[Document] = []
-        current_section = "Unknown"
 
         print(f"[Ingestion] Loading: {pdf_path.name}")
 
-        with pdfplumber.open(pdf_path) as pdf:
-            total_pages = len(pdf.pages)
-            print(f"[Ingestion] Total pages: {total_pages}")
+        # Open with fitz for fast, low-memory page iteration
+        fitz_doc = fitz.open(str(pdf_path))
+        total_pages = len(fitz_doc)
+        print(f"[Ingestion] Total pages: {total_pages}")
 
-            for page_num, page in enumerate(pdf.pages, start=1):
+        batch: list[Document] = []
+        total_table_chunks = 0
+        total_chunks = 0
+        current_section = "Unknown"
 
-                # ── Extract tables first (before text, so text is cleaner) ──
-                # Use intersection_tolerance to prevent vector-heavy pages from causing massive RAM spikes (OOM 137)
-                try:
-                    tables = page.extract_tables(table_settings={"intersection_tolerance": 15, "join_tolerance": 15})
-                except Exception:
-                    tables = []
-                table_docs = self._process_tables(
-                    tables, page_num, source_name, current_section
-                )
-                documents.extend(table_docs)
+        for page_num in range(1, total_pages + 1):
+            try:
+                # ── Text extraction via PyMuPDF (fast, no RAM spike) ──────
+                fitz_page = fitz_doc[page_num - 1]
+                text = fitz_page.get_text("text")
+                del fitz_page
 
-                # ── Extract plain text ────────────────────────────────────
-                text = page.extract_text()
+                # Check if this page introduces a new section
+                detected_section = detect_section(text)
+                if detected_section != "Unknown":
+                    current_section = detected_section
 
-                # Fallback to pypdf if pdfplumber returns nothing
-                if not text or len(text.strip()) < 20:
-                    text = self._pypdf_fallback(pdf_path, page_num)
+                # ── Table extraction via pdfplumber (only if page has text)
+                tables = []
+                if text and len(text.strip()) > 30:
+                    try:
+                        with pdfplumber.open(str(pdf_path)) as plumber_pdf:
+                            plumber_page = plumber_pdf.pages[page_num - 1]
+                            tables = plumber_page.extract_tables(
+                                table_settings={"intersection_tolerance": 20, "join_tolerance": 20}
+                            ) or []
+                            plumber_page.flush_cache()
+                    except Exception:
+                        tables = []
 
-                if not text or len(text.strip()) < 20:
-                    continue
+                table_docs = self._process_tables(tables, page_num, source_name, current_section)
+                batch.extend(table_docs)
+                total_table_chunks += len(table_docs)
 
-                # ── Update running section tracker ─────────────────────────
-                detected = detect_section(text)
-                if detected != "Unknown":
-                    current_section = detected
+                # ── Text chunking ─────────────────────────────────────────
+                if text and len(text.strip()) >= 20:
+                    chunks = self._chunk_text(text)
+                    for chunk_idx, chunk in enumerate(chunks):
+                        batch.append(Document(
+                            page_content=chunk,
+                            metadata={
+                                "source":      source_name,
+                                "page":        page_num,
+                                "total_pages": total_pages,
+                                "chunk_index": chunk_idx,
+                                "is_table":    False,
+                                "section":     current_section,
+                                "char_count":  len(chunk),
+                            }
+                        ))
 
-                # ── Chunk and wrap as Documents ────────────────────────────
-                chunks = self._chunk_text(text)
-                for chunk_idx, chunk in enumerate(chunks):
-                    doc = Document(
-                        page_content=chunk,
-                        metadata={
-                            "source":       source_name,
-                            "page":         page_num,
-                            "total_pages":  total_pages,
-                            "section":      current_section,
-                            "chunk_index":  chunk_idx,
-                            "is_table":     False,
-                            "char_count":   len(chunk),
-                        }
-                    )
-                    documents.append(doc)
+            except Exception as e:
+                print(f"[Ingestion] Skipping page {page_num}: {e}")
 
-                # Clear complex table-parsing caches to prevent OOM on giant PDFs
-                page.flush_cache()
+            # ── Streaming flush every batch_size pages ────────────────────
+            if store is not None and page_num % batch_size == 0:
+                total_chunks += len(batch)
+                print(f"[Ingestion] Page {page_num}/{total_pages} — flushing {len(batch)} chunks...")
+                if getattr(store, '_store', None) is None:
+                    store.build(batch)
+                else:
+                    store.add_documents(batch)
+                batch = []
+                gc.collect()
+
+        fitz_doc.close()
+
+        # Flush remaining pages
+        if batch:
+            total_chunks += len(batch)
+            if store is not None:
+                print(f"[Ingestion] Final flush — {len(batch)} chunks...")
+                if getattr(store, '_store', None) is None:
+                    store.build(batch)
+                else:
+                    store.add_documents(batch)
+            else:
+                documents = batch
+
+        if store is not None:
+            print(f"[Ingestion] ✓ Complete. {total_chunks} total chunks "
+                  f"({total_table_chunks} table chunks) written to store.")
+            return []
 
         print(f"[Ingestion] Produced {len(documents)} chunks "
               f"({sum(1 for d in documents if d.metadata['is_table'])} table chunks)")
         return documents
+
+
 
     def load_directory(self, pdf_dir: str) -> list[Document]:
         """Load all PDFs in a directory and return combined Document list."""
@@ -221,7 +242,13 @@ class PDFIngestionPipeline:
                     end = break_at
 
             chunks.append(text[start:end].strip())
-            start = end - self.chunk_overlap  # slide back by overlap
+            
+            # Advance start by at least 1, avoiding infinite backwards loops
+            next_start = end - self.chunk_overlap
+            if next_start <= start:
+                start += max(1, self.chunk_size - self.chunk_overlap)
+            else:
+                start = next_start
 
         return [c for c in chunks if c]
 
@@ -247,9 +274,9 @@ class PDFIngestionPipeline:
                 metadata={
                     "source":      source_name,
                     "page":        page_num,
-                    "section":     current_section,
                     "chunk_index": table_idx,
                     "is_table":    True,
+                    "section":     current_section,
                     "char_count":  len(serialized),
                 }
             )
