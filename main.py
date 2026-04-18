@@ -12,6 +12,7 @@ Usage:
 
 import sys
 import argparse
+import os
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -23,9 +24,8 @@ from src.evaluation.benchmark import BenchmarkEvaluator, BENCHMARK
 
 BANNER = """
 ╔══════════════════════════════════════════════════════════╗
-║         Agentic Financial Auditor  —  SEC 10-K           ║
-║  Companies: AAPL · MSFT · AMZN · TSLA · META  (FY2023)  ║
-║  Type a question, 'help', or 'quit' to exit              ║
+║         Agentic Financial Auditor  —  Global Filings     ║
+║  Type a question, 'help', 'companies', or 'quit'         ║
 ╚══════════════════════════════════════════════════════════╝
 """
 
@@ -44,16 +44,15 @@ Example questions:
   What is the combined revenue of Apple and Microsoft?
 """
 
-COMPANIES = """
-Available companies in the knowledge base:
-  apple_10k_2023      Apple Inc. (AAPL)        FY ended Sep 30 2023
-  microsoft_10k_2023  Microsoft Corp (MSFT)    FY ended Jun 30 2023
-  amazon_10k_2023     Amazon.com Inc. (AMZN)   FY ended Dec 31 2023
-  tesla_10k_2023      Tesla Inc. (TSLA)         FY ended Dec 31 2023
-  meta_10k_2023       Meta Platforms (META)     FY ended Dec 31 2023
-
-All monetary values are in millions USD.
-"""
+def get_companies_text(agent: FinancialAuditorAgent) -> str:
+    sources = agent._store.get_all_sources()
+    if not sources:
+        return "No documents found in knowledge base."
+    text = "Available documents in the knowledge base:\n"
+    for s in sources:
+        text += f"  - {s}\n"
+    text += "\nAll monetary values are typically in millions USD."
+    return text
 
 
 def run_interactive(agent: FinancialAuditorAgent):
@@ -78,7 +77,7 @@ def run_interactive(agent: FinancialAuditorAgent):
             print(HELP_TEXT)
             continue
         elif cmd == "companies":
-            print(COMPANIES)
+            print(get_companies_text(agent))
             continue
 
         agent.query(question)
@@ -106,22 +105,51 @@ def run_single_query(agent: FinancialAuditorAgent, question: str):
     agent.query(question)
 
 
+def run_ingestion(agent: FinancialAuditorAgent, pdf_path: str):
+    """Dynamically ingest a PDF file into the vector store."""
+    from src.ingestion.pdf_loader import PDFIngestionPipeline
+    path = Path(pdf_path)
+    if not path.exists():
+        print(f"[Error] File not found: {pdf_path}")
+        return
+    print(f"Ingesting {path.name}...")
+    pipeline = PDFIngestionPipeline(chunk_size=1000, chunk_overlap=150)
+    documents = pipeline.load(str(path))
+    if getattr(agent._store, '_store', None) is None:
+        agent._store.build(documents)
+    else:
+        agent._store.add_documents(documents)
+    print(f"Successfully ingested {Path(path).name}!")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Agentic Financial Auditor")
     parser.add_argument("--eval",    action="store_true", help="Run benchmark evaluation")
     parser.add_argument("--cat",     type=str, default=None, help="Eval category: A, B, or C")
     parser.add_argument("--query",   type=str, default=None, help="Single question to ask")
     parser.add_argument("--quiet",   action="store_true",    help="Suppress verbose trace")
+    parser.add_argument("--ingest",  type=str, default=None, help="Path to PDF to ingest dynamically")
     args = parser.parse_args()
 
     verbose = not args.quiet
-    agent = FinancialAuditorAgent(verbose=verbose).load()
-
-    if args.eval:
+    
+    if args.ingest:
+        agent = FinancialAuditorAgent(verbose=verbose)
+        try:
+            agent.load()
+        except Exception:
+            pass # DB wiped, normal behavior. Will build below.
+            
+        if os.path.exists(args.ingest):
+            run_ingestion(agent, args.ingest)
+    elif args.eval:
+        agent = FinancialAuditorAgent(verbose=verbose).load()
         run_evaluation(agent, category=args.cat)
     elif args.query:
+        agent = FinancialAuditorAgent(verbose=verbose).load()
         run_single_query(agent, args.query)
     else:
+        agent = FinancialAuditorAgent(verbose=verbose).load()
         run_interactive(agent)
 
 

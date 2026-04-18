@@ -50,33 +50,25 @@ LLM_PROVIDER    = os.getenv("LLM_PROVIDER", "ollama").lower()
 CHROMA_DIR      = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
 
 # ── System Prompt ─────────────────────────────────────────────────────────────
-SYSTEM_PROMPT = """You are a Financial Auditor AI. Answer questions using SEC 10-K filings only.
+SYSTEM_PROMPT = """You are an Agentic Financial Auditor AI. Answer questions using the provided financial documents only.
 
-TOOLS:
-- retrieve_tables(query, company): fetch financial tables with exact numbers
-- calculate(expression): evaluate arithmetic — accepts ONLY actual numbers, e.g. calculate("17660 / 8891")
-- calculate_margin(profit_value, revenue_value): margin %
-- calculate_growth(current_value, previous_value): YoY growth %
-- calculate_pct(part, whole): part-of-whole %
-
-STRICT RULES — follow every single one:
-1. Always call retrieve_tables before any calculation. Never skip retrieval.
-2. Read the retrieved table carefully. Copy the exact dollar amounts shown.
-3. Call calculate() with the REAL numbers you found. NEVER use placeholder or example numbers like 123456 or 987654. Using fake numbers is a critical error.
-4. calculate() only accepts arithmetic with numeric literals: digits, +, -, *, /, (, ). No variable names.
-5. For multi-step calculations: compute each intermediate result separately, then plug those numbers into the next calculate() call.
-6. For multi-company questions: call retrieve_tables once per company.
+STRICT TOOL USAGE RULES:
+1. You MUST use your natively bound tools (like retrieve_tables, calculate) to get answers.
+2. NEVER output raw JSON text or "suggest" a tool call in your conversation. ACTUALLY INVOKE the tool structurally.
+3. ALWAYS invoke retrieve_tables before any calculation. Never skip retrieval. Never guess numbers.
+4. Read the retrieved table carefully. Pass EXACT numbers into calculate tools. NEVER use variables or placeholder numbers (e.g. 12345).
+5. For multi-step calculations: compute each intermediate result sequentially.
 
 FINANCIAL RATIO DEFINITIONS:
-- Operating Leverage Ratio (OLR) = Gross Profit / Operating Income  (NOT revenue)
+- Operating Leverage Ratio (OLR) = Gross Profit / Operating Income
 - R&D Intensity = R&D Expense / Total Revenue
-- Gross Margin = Gross Profit / Revenue * 100
-- Net Margin = Net Income / Revenue * 100
+- Gross Margin = (Gross Profit / Revenue) * 100
+- Net Margin = (Net Income / Revenue) * 100
 
-ANSWER FORMAT — be concise and professional:
-State only: the final numeric result, the formula used, and the source figures. One paragraph maximum. No bullet points.
+ANSWER FORMAT:
+Be concise. State the final numeric result, the formula used, and the precise source figures. One paragraph maximum. No bullet points.
 
-Company source names: apple_10k_2023 | microsoft_10k_2023 | amazon_10k_2023 | tesla_10k_2023 | meta_10k_2023"""
+Available Document Sources: {source_names}"""
 
 
 # ── Retrieval Tools ───────────────────────────────────────────────────────────
@@ -85,18 +77,24 @@ def make_retrieval_tools(store: FinancialVectorStore):
     """Factory creating retrieval tools bound to a specific vector store."""
 
     @tool
-    def retrieve_financial_data(query: str, company: Optional[str] = None) -> str:
+    def retrieve_financial_data(query: str, company: Optional[str] = None, section: Optional[str] = None) -> str:
         """
-        Search SEC 10-K filings for narrative financial information.
-        Use for business descriptions, risk factors, MD&A commentary.
+        Search financial filings for narrative information.
+        Use for business descriptions, risk factors, management commentary.
 
         Args:
             query  : what to search for, e.g. "revenue growth services segment"
             company: source name filter, e.g. "apple_10k_2023". Leave empty for all companies.
+            section: explicitly target a structural section. Use "Management Discussion", "Director's Report", "Risk Factors" etc.
         """
-        docs = store.semantic_search(query, k=4, source=company)
+        import difflib
+        if company:
+            matches = difflib.get_close_matches(company, store.get_all_sources(), n=1, cutoff=0.3)
+            company = matches[0] if matches else company
+
+        docs = store.semantic_search(query, k=4, source=company, section=section)
         if not docs:
-            return "No relevant documents found."
+            return "ERROR: No relevant documents found. DO NOT GUESS NUMBERS. Tell the user you lack the data."
         parts = []
         for i, doc in enumerate(docs, 1):
             m = doc.metadata
@@ -107,19 +105,26 @@ def make_retrieval_tools(store: FinancialVectorStore):
         return "\n\n---\n\n".join(parts)
 
     @tool
-    def retrieve_tables(query: str, company: Optional[str] = None) -> str:
+    def retrieve_tables(query: str, company: Optional[str] = None, section: Optional[str] = None) -> str:
         """
         Search ONLY financial tables — income statements, balance sheets, segment revenue.
-        Use this when you need specific numbers to pass to a calculator tool.
-        Tables are in pipe-delimited format: "Net income | $96,995 | $99,803"
+        CRITICAL INSTRUCTION: If looking for profit, margin, net income, or EPS, YOU MUST pass section="Income Statement".
+        If looking for assets or liabilities, YOU MUST pass section="Balance Sheet".
+        If looking for cash, pass section="Cash Flows".
 
         Args:
             query  : the metric to find, e.g. "gross profit net income EPS revenue"
             company: source name filter, e.g. "tesla_10k_2023". Highly recommended to set this.
+            section: financial section filter (highly recommended), e.g. "Income Statement"
         """
-        docs = store.table_search(query, k=3, source=company)
+        import difflib
+        if company:
+            matches = difflib.get_close_matches(company, store.get_all_sources(), n=1, cutoff=0.3)
+            company = matches[0] if matches else company
+
+        docs = store.table_search(query, k=15, source=company, section=section)
         if not docs:
-            return "No financial tables found."
+            return "ERROR: No financial tables found. YOU CANNOT PROCEED. DO NOT CALCULATE. DO NOT GUESS."
         parts = []
         for i, doc in enumerate(docs, 1):
             m = doc.metadata
@@ -197,13 +202,32 @@ class FinancialAuditorAgent:
                 temperature=0,
             )
 
+        sources = self._store.get_all_sources()
+        source_names_str = " | ".join(sources) if sources else "None available yet"
+        dynamic_prompt = SYSTEM_PROMPT.format(source_names=source_names_str)
+
         self._agent = create_react_agent(
             model=llm,
             tools=all_tools,
-            prompt=SystemMessage(content=SYSTEM_PROMPT),
+            prompt=SystemMessage(content=dynamic_prompt),
         )
         print("[Agent] Ready.\n")
         return self
+
+    def ingest(self, file_path: str):
+        """Dynamically add a PDF to the vector store."""
+        from src.ingestion.pdf_loader import PDFIngestionPipeline
+        from pathlib import Path
+        
+        loader = PDFIngestionPipeline()
+        docs = loader.load_directory([Path(file_path)])
+        
+        if getattr(self._store, '_store', None) is None:
+            # The database was entirely wiped
+            self._store.build(docs)
+        else:
+            # The database exists and is loaded
+            self._store.add_documents(docs)
 
     def query(self, question: str) -> dict:
         """
@@ -223,9 +247,16 @@ class FinancialAuditorAgent:
             print(f"  QUERY: {question}")
             print(f"{'='*65}\n")
 
-        result = self._agent.invoke(
-            {"messages": [HumanMessage(content=question)]}
-        )
+        config = {"recursion_limit": 15}
+
+        try:
+            result = self._agent.invoke(
+                {"messages": [HumanMessage(content=question)]},
+                config=config
+            )
+        except Exception as e:
+            print(f"\n[Error] The agent took too long or encountered an error: {str(e)}")
+            return {"question": question, "answer": "Agent halted.", "steps": [], "messages": []}
 
         answer = result["messages"][-1].content
         steps  = extract_steps(result["messages"])

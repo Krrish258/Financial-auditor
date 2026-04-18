@@ -106,6 +106,14 @@ class FinancialVectorStore:
         )
         print(f"[VectorStore] Loaded. Collection size: {self._store._collection.count()} chunks")
 
+    def add_documents(self, documents: list[Document]) -> None:
+        """Append new documents to an existing loaded store."""
+        self._require_store()
+        ids = [self._make_id(doc) for doc in documents]
+        print(f"[VectorStore] Adding {len(documents)} chunks to existing ChromaDB...")
+        self._store.add_documents(documents, ids=ids)
+        print(f"[VectorStore] Done. New collection size: {self._store._collection.count()} chunks")
+
     def get_or_build(self, documents: list[Document]) -> None:
         """Load from disk if available, otherwise build from documents."""
         chroma_path = Path(self.persist_dir) / "chroma.sqlite3"
@@ -140,15 +148,17 @@ class FinancialVectorStore:
     def table_search(
         self,
         query: str,
-        k: int = 4,
+        k: int = 5,
         source: Optional[str] = None,
+        section: Optional[str] = None,
     ) -> list[Document]:
         """
-        Retrieve only table chunks. Used by the agent when it needs raw
-        numbers rather than narrative context.
+        Retrieve financial numbers. 
+        (We intentionally DO NOT filter by is_table=True anymore because real-world
+        reports use invisible gridlines, causing structural tables to parse as text chunks).
         """
         self._require_store()
-        where = self._build_filter(source=source, is_table=True)
+        where = self._build_filter(source=source, section=section)
         return self._store.similarity_search(query, k=k, filter=where)
 
     def company_search(

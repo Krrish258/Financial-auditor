@@ -12,18 +12,28 @@ Design decisions relevant to the research paper:
 
 import re
 import os
+import json
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 
 import pdfplumber
 from pypdf import PdfReader
 from langchain_core.documents import Document
 
-
-# ── 10-K Section Patterns ────────────────────────────────────────────────────
-# Matches standard SEC 10-K item headers in both uppercase and title case.
-# These are used to tag each page/chunk with the correct financial section.
+# ── Section Patterns ─────────────────────────────────────────────────────────
+# Matches global financial standard headers (India, EU, SEC 10-K, etc).
+# Used to tag each page/chunk with the correct financial section context.
 SECTION_PATTERNS = [
+    # Global / Universal Patterns
+    (r"balance\s+sheet|statement\s+of\s+financial\s+position", "Balance Sheet"),
+    (r"income\s+statement|profit\s+and\s+loss|p&l|statement\s+of\s+comprehensive\s+income", "Income Statement"),
+    (r"cash\s+flow|statement\s+of\s+cash\s+flows", "Cash Flows"),
+    (r"notes\s+to\s+accounts|notes\s+to\s+financial\s+statements", "Notes to Accounts"),
+    (r"director\'?s\s+report|board\'?s\s+report", "Director's Report"),
+    (r"independent\s+auditor\'?s\s+report", "Auditor's Report"),
+    (r"management\s+discussion|md&a", "Management Discussion"),
+    
+    # Legacy US SEC 10-K Specific (Maintained for backward compatibility)
     (r"item\s+1a[\.\s]", "Item 1A: Risk Factors"),
     (r"item\s+1b[\.\s]", "Item 1B: Unresolved Staff Comments"),
     (r"item\s+1[\.\s]",  "Item 1: Business"),
@@ -52,17 +62,29 @@ def detect_section(text: str) -> str:
 
 def table_to_text(table: list[list]) -> str:
     """
-    Convert a pdfplumber table (list of rows) to pipe-delimited plain text.
-
+    Convert a pdfplumber table (list of rows) to a Markdown table.
+    
     Empty cells are replaced with '-' so the LLM can parse column alignment.
     Example output:
-        Revenue | 2023 | 2022
-        Net Sales | $394,328 | $365,817
+    | Revenue | 2023 | 2022 |
+    |---|---|---|
+    | Net Sales | $394,328 | $365,817 |
     """
+    if not table or len(table) == 0:
+        return ""
+        
     rows = []
-    for row in table:
-        cleaned = [str(cell).strip() if cell else "-" for cell in row]
-        rows.append(" | ".join(cleaned))
+    for i, row in enumerate(table):
+        # Replace newlines internally in a cell and pad with spaces
+        cleaned = [str(cell).replace("\n", " ").strip() if cell else "-" for cell in row]
+        # Build the markdown row
+        rows.append("| " + " | ".join(cleaned) + " |")
+        
+        # After the first row, add the markdown header separator line
+        if i == 0:
+            separator = "|" + "|".join(["---"] * len(row)) + "|"
+            rows.append(separator)
+            
     return "\n".join(rows)
 
 
@@ -107,7 +129,11 @@ class PDFIngestionPipeline:
             for page_num, page in enumerate(pdf.pages, start=1):
 
                 # ── Extract tables first (before text, so text is cleaner) ──
-                tables = page.extract_tables()
+                # Use intersection_tolerance to prevent vector-heavy pages from causing massive RAM spikes (OOM 137)
+                try:
+                    tables = page.extract_tables(table_settings={"intersection_tolerance": 15, "join_tolerance": 15})
+                except Exception:
+                    tables = []
                 table_docs = self._process_tables(
                     tables, page_num, source_name, current_section
                 )
@@ -144,6 +170,9 @@ class PDFIngestionPipeline:
                         }
                     )
                     documents.append(doc)
+
+                # Clear complex table-parsing caches to prevent OOM on giant PDFs
+                page.flush_cache()
 
         print(f"[Ingestion] Produced {len(documents)} chunks "
               f"({sum(1 for d in documents if d.metadata['is_table'])} table chunks)")
@@ -203,14 +232,10 @@ class PDFIngestionPipeline:
         source_name: str,
         current_section: str,
     ) -> list[Document]:
-        """
-        Serialize extracted tables and wrap each as a Document.
-        Tables are kept as single chunks regardless of size - splitting a
-        financial table mid-row destroys its meaning.
-        """
+        """Serialize extracted tables and wrap each as a Document."""
         docs = []
         for table_idx, table in enumerate(tables):
-            if not table or len(table) < 2:   # skip empty / single-row tables
+            if not table or len(table) < 2:
                 continue
 
             serialized = table_to_text(table)
